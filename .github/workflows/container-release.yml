@@ -1,25 +1,32 @@
 name: Container release
 
-# Reusable workflow. Builds the caller's image, smoke tests it, publishes that
-# same image to GHCR and creates a GitHub Release with its digest, an SBOM and
-# build provenance. See README.md for how to call it.
+# Reusable workflow. Builds the caller's image or images, smoke tests them
+# together, publishes those same images to GHCR, signs each one (build
+# provenance and SBOM) and creates a GitHub Release. See README.md.
 on:
   workflow_call:
     inputs:
+      images:
+        description: >-
+          JSON array for more than one image, e.g.
+          [{"name":"backend","context":"backend"}]. Each entry takes name,
+          context, and optionally dockerfile and target.
+        type: string
+        default: ''
       context:
-        description: Docker build context
+        description: Docker build context (single image)
         type: string
         default: .
       dockerfile:
-        description: Path of the Dockerfile
+        description: Path of the Dockerfile (single image)
         type: string
         default: Dockerfile
       target:
-        description: Dockerfile stage to build (empty builds the last one)
+        description: Dockerfile stage to build (single image; empty builds the last one)
         type: string
         default: ''
       smoke-test:
-        description: Executable in the caller that takes the image as its only argument
+        description: Executable in the caller that takes the images, in order, as its arguments
         type: string
         default: .github/scripts/smoke-test.sh
       ci-workflow:
@@ -28,26 +35,25 @@ on:
         default: ci.yml
 
 jobs:
-  release:
+  build:
     name: Build, test and publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
-      contents: write # create the release
+      contents: read
       actions: read # read the CI result for the tagged commit
       packages: write
-      attestations: write
-      id-token: write # sign the attestations
     env:
       GH_TOKEN: ${{ github.token }}
       SYFT_IMAGE: anchore/syft:v1.58.0
+    outputs:
+      images: ${{ steps.push.outputs.images }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
       - name: The tag must be a version on a commit of main that passed CI
-        id: names
         env:
           CI_WORKFLOW: ${{ inputs.ci-workflow }}
         run: |
@@ -56,7 +62,35 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
           passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$CI_WORKFLOW/runs?head_sha=$GITHUB_SHA&event=push&branch=main&status=success" --jq .total_count)"
           [ "$passed" -gt 0 ] || { echo "$CI_WORKFLOW has not passed on main for $GITHUB_SHA" >&2; exit 1; }
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Work out what to build
+        env:
+          IMAGES: ${{ inputs.images }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          if [ -z "$IMAGES" ]; then
+            IMAGES="$(jq -nc --arg c "$CONTEXT" --arg d "$DOCKERFILE" --arg t "$TARGET" \
+              '[{name: "", context: $c, dockerfile: $d, target: $t}]')"
+          fi
+          base="ghcr.io/${GITHUB_REPOSITORY,,}"
+          jq -ce --arg base "$base" '
+            if type != "array" or length == 0 then error("images must be a non-empty array") else . end
+            | map(
+                (.name // "") as $n
+                | if ($n | test("^[a-z0-9-]*$") | not) then error("bad image name: \($n)") else . end
+                | if (.context // "") == "" then error("every image needs a context") else . end
+                | {
+                    image: (if $n == "" then $base else "\($base)-\($n)" end),
+                    context,
+                    dockerfile: (.dockerfile // "\(.context)/Dockerfile"),
+                    target: (.target // ""),
+                    sbom: (if $n == "" then "sbom.spdx.json" else "sbom-\($n).spdx.json" end)
+                  })
+            | if (map(.image) | unique | length) != length then error("image names must be unique") else . end
+          ' <<<"$IMAGES" > "$RUNNER_TEMP/plan.json"
+          cat "$RUNNER_TEMP/plan.json"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
@@ -72,90 +106,132 @@ jobs:
           password: ${{ github.token }}
 
       - name: Refuse to move an existing version
-        env:
-          IMAGE: ${{ steps.names.outputs.image }}
         run: |
-          if out="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_REF_NAME" 2>&1)"; then
-            echo "$IMAGE:$GITHUB_REF_NAME already exists; versions are never moved." >&2
-            exit 1
-          fi
-          # Any other registry error must not pass for "not published yet".
-          grep -qiE 'not found|manifest unknown' <<<"$out" || { echo "$out" >&2; exit 1; }
+          jq -r '.[].image' "$RUNNER_TEMP/plan.json" | while read -r image; do
+            if out="$(docker buildx imagetools inspect "$image:$GITHUB_REF_NAME" 2>&1)"; then
+              echo "$image:$GITHUB_REF_NAME already exists; versions are never moved." >&2
+              exit 1
+            fi
+            # Any other registry error must not pass for "not published yet".
+            grep -qiE 'not found|manifest unknown' <<<"$out" || { echo "$out" >&2; exit 1; }
+          done
 
-      - name: Build the image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ${{ inputs.context }}
-          file: ${{ inputs.dockerfile }}
-          target: ${{ inputs.target }}
-          push: false
-          load: true
-          provenance: false
-          tags: ${{ steps.names.outputs.image }}:${{ github.ref_name }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Build the images
+        run: |
+          jq -c '.[]' "$RUNNER_TEMP/plan.json" | while read -r entry; do
+            get() { jq -r "$1" <<<"$entry"; }
+            args=(--load --provenance=false --file "$(get .dockerfile)" --tag "$(get .image):$GITHUB_REF_NAME"
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+              --label "org.opencontainers.image.revision=$GITHUB_SHA")
+            [ -n "$(get .target)" ] && args+=(--target "$(get .target)")
+            docker buildx build "${args[@]}" "$(get .context)" </dev/null
+          done
 
-      - name: Smoke-test the image
+      - name: Smoke-test the images together
         env:
-          IMAGE: ${{ steps.names.outputs.image }}
           SMOKE_TEST: ${{ inputs.smoke-test }}
-        run: '"./$SMOKE_TEST" "$IMAGE:$GITHUB_REF_NAME"'
-
-      - name: Publish the tested image
-        id: push
-        env:
-          IMAGE: ${{ steps.names.outputs.image }}
         run: |
-          docker push "$IMAGE:$GITHUB_REF_NAME"
-          ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$GITHUB_REF_NAME" | grep -F "$IMAGE@" | head -1)"
-          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+          mapfile -t refs < <(jq -r --arg tag "$GITHUB_REF_NAME" '.[] | "\(.image):\($tag)"' "$RUNNER_TEMP/plan.json")
+          "./$SMOKE_TEST" "${refs[@]}"
 
-      - name: Generate the SBOM
-        env:
-          IMAGE: ${{ steps.names.outputs.image }}
-          DIGEST: ${{ steps.push.outputs.digest }}
+      - name: Publish the tested images and describe them
+        id: push
         run: |
           out="$RUNNER_TEMP/release"
           mkdir "$out"
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$SYFT_IMAGE" \
-            "docker:$IMAGE:$GITHUB_REF_NAME" -o spdx-json > "$out/sbom.spdx.json"
-          echo "$IMAGE@$DIGEST" > "$out/image.txt"
-          (cd "$out" && sha256sum image.txt sbom.spdx.json > SHA256SUMS)
+          published='[]'
+          while read -r entry; do
+            image="$(jq -r .image <<<"$entry")"
+            sbom="$(jq -r .sbom <<<"$entry")"
+            docker push "$image:$GITHUB_REF_NAME"
+            ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image:$GITHUB_REF_NAME" | grep -F "$image@" | head -1)"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$SYFT_IMAGE" \
+              "docker:$image:$GITHUB_REF_NAME" -o spdx-json > "$out/$sbom" </dev/null
+            echo "$ref" >> "$out/image.txt"
+            published="$(jq -c --arg image "$image" --arg digest "${ref#*@}" --arg sbom "$sbom" \
+              '. + [{image: $image, digest: $digest, sbom: $sbom}]' <<<"$published")"
+          done < <(jq -c '.[]' "$RUNNER_TEMP/plan.json")
+          (cd "$out" && sha256sum image.txt ./*.spdx.json | sed 's|\./||' > SHA256SUMS)
+          echo "images=$published" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  attest:
+    name: Sign
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+      attestations: write
+      id-token: write # sign the attestations
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.images) }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release
+          path: release
+
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
 
       - name: Attest the build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ steps.names.outputs.image }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-name: ${{ matrix.image }}
+          subject-digest: ${{ matrix.digest }}
           push-to-registry: true
           create-storage-record: false
 
       - name: Attest the SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-name: ${{ steps.names.outputs.image }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          sbom-path: ${{ runner.temp }}/release/sbom.spdx.json
+          subject-name: ${{ matrix.image }}
+          subject-digest: ${{ matrix.digest }}
+          sbom-path: release/${{ matrix.sbom }}
           push-to-registry: true
           create-storage-record: false
 
+  release:
+    name: Create the GitHub Release
+    needs: attest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release
+          path: release
+
       - name: Create the GitHub Release
         run: |
-          out="$RUNNER_TEMP/release"
-          image="$(cat "$out/image.txt")"
           {
-            echo "## Image"
+            echo "## Images"
             echo
-            echo "\`$image\`"
+            while read -r ref; do echo "- \`$ref\`"; done < release/image.txt
             echo
-            echo "Verify it before deploying:"
+            echo "Verify before deploying:"
             echo
             echo '```'
-            echo "gh attestation verify oci://$image --repo $GITHUB_REPOSITORY --signer-repo yaeouk-rajab/release-workflows"
+            while read -r ref; do
+              echo "gh attestation verify oci://$ref --repo $GITHUB_REPOSITORY --signer-repo yaeouk-rajab/release-workflows"
+            done < release/image.txt
             echo '```'
-          } > "$RUNNER_TEMP/notes.md"
+          } > notes.md
           flags=()
           [[ "$GITHUB_REF_NAME" == *-* ]] && flags+=(--prerelease)
-          gh release create "$GITHUB_REF_NAME" "$out"/* --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/notes.md" --generate-notes "${flags[@]}"
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes "${flags[@]}"
