@@ -63,6 +63,6 @@ non-zero if the app does not work.
 The image is signed by the shared workflow, so name it as the signer:
 
 ```
-gh attestation verify oci://ghcr.io/<owner>/<repository>@<digest> \\
+gh attestation verify oci://ghcr.io/<owner>/<repository>@<digest> \
   --repo <owner>/<repository> --signer-repo yaeouk-rajab/release-workflows
 ```
