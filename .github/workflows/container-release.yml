@@ -221,7 +221,7 @@ jobs:
           {
             echo "## Images"
             echo
-            sed 's/.*/- `&`/' release/image.txt
+            while read -r ref; do echo "- \`$ref\`"; done < release/image.txt
             echo
             echo "Verify before deploying:"
             echo
